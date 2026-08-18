@@ -1,116 +1,61 @@
 pipeline {
-    agent any
+    agent none // Désactive l'agent au niveau global
 
-    // Partie C : Retention des builds et Timeout global (15 minutes max)
     options {
-        buildDiscarder(logRotator(numToKeepStr: '10', artifactNumToKeepStr: '5'))
+        buildDiscarder(logRotator(numToKeepStr: '10'))
         timeout(time: 15, unit: 'MINUTES')
         disableConcurrentBuilds()
     }
 
-    // Partie B : Paramètres configurables
     parameters {
-        choice(
-            name: 'ENVIRONMENT', 
-            choices: ['dev', 'test', 'prod'], 
-            description: 'Environnement de destination cible'
-        )
-        string(
-            name: 'VERSION', 
-            defaultValue: '1.0.0', 
-            description: 'Numéro de version de l\'artefact (ex: 1.0.0)'
-        )
-        booleanParam(
-            name: 'DRY_RUN', 
-            defaultValue: true, 
-            description: 'Si coché, simule l\'exécution sans appliquer les modifications'
-        )
-        string(
-            name: 'CHANGE_REFERENCE', 
-            defaultValue: 'TICKET-000', 
-            description: 'Référence du ticket JIRA ou de la demande de changement'
-        )
+        choice(name: 'ENVIRONMENT', choices: ['dev', 'test', 'prod'], description: 'Environnement cible')
+        string(name: 'VERSION', defaultValue: '1.0.0', description: 'Version de l\'artefact')
+        booleanParam(name: 'DRY_RUN', defaultValue: true, description: 'Mode simulation')
+        string(name: 'CHANGE_REFERENCE', defaultValue: 'TICKET-404', description: 'Référence du ticket')
     }
 
     stages {
-        stage('Préparation & Informations Git') {
+        stage('Contrôle & Outils (Agent AWS Lab)') {
+            // Étape 4 : Exécution restreinte uniquement à l'agent étiqueté 'aws-lab'
+            agent { label 'aws-lab' }
             steps {
                 script {
-                    // Extraction du commit hash court (Partie A)
-                    def gitCommit = sh(script: 'git rev-parse --short HEAD || echo "no-git"', returnStdout: true).trim()
-                    
-                    // Partie A : Nom de build explicite (#BUILD - HASH)
-                    currentBuild.displayName = "#${BUILD_NUMBER}-${gitCommit}"
-                    
-                    echo "=============================================="
-                    echo "Début du build : ${currentBuild.displayName}"
-                    echo "Ticket / Ref  : ${params.CHANGE_REFERENCE}"
-                    echo "=============================================="
+                    def commitHash = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+                    currentBuild.displayName = "#${BUILD_NUMBER}-${commitHash}"
                 }
-            }
-        }
-
-        stage('Validation des Paramètres') {
-            steps {
-                script {
-                    // Partie B : Refus strict si l'environnement est invalide
-                    def allowedEnvs = ['dev', 'test', 'prod']
-                    if (!allowedEnvs.contains(params.ENVIRONMENT)) {
-                        error "ERREUR : L'environnement '${params.ENVIRONMENT}' est invalide. Valeurs autorisées : ${allowedEnvs}"
-                    }
-
-                    // Validation du format de version (chiffres.chiffres.chiffres)
-                    if (!(params.VERSION =~ /^[0-9]+\.[0-9]+\.[0-9]+$/)) {
-                        echo "AVERTISSEMENT : Le format de version '${params.VERSION}' ne respecte pas le schéma SemVer (ex: 1.0.0)."
-                    }
-
-                    echo "Validation réussie pour l'environnement : ${params.ENVIRONMENT}"
-                }
-            }
-        }
-
-        stage('Exécution & Génération d\'Artefact') {
-            steps {
+                echo "=== Vérification des dépendances sur l'agent aws-lab ==="
                 sh '''
-                    echo "=== Contexte d'exécution ==="
-                    echo "Environnement  : ${ENVIRONMENT}"
-                    echo "Version        : ${VERSION}"
-                    echo "Mode Dry-Run   : ${DRY_RUN}"
-                    echo "Réf. Changement: ${CHANGE_REFERENCE}"
-                    
-                    if [ "${DRY_RUN}" = "true" ]; then
-                        echo "[DRY-RUN] Simulation de l'exécution (aucune modification appliquée)."
-                    else
-                        echo "[DEPLOY] Déploiement effectif en cours..."
-                    fi
-
-                    # Partie A : Génération de l'artefact
-                    mkdir -p artifacts
-                    COMMIT_HASH=$(git rev-parse --short HEAD 2>/dev/null || echo "N/A")
-                    printf 'build=%s\ncommit=%s\nenvironment=%s\nversion=%s\n' "$BUILD_NUMBER" "$COMMIT_HASH" "$ENVIRONMENT" "$VERSION" > artifacts/build-info.txt
+                    java -version
+                    git --version
+                    aws --version
+                    ansible --version
                 '''
             }
         }
 
-        stage('Post-traitement & Archivage') {
+        stage('Déploiement AWS (Agent AWS Lab)') {
+            agent { label 'aws-lab' }
             steps {
-                echo "Archivage des artefacts de build..."
-                // Archivage de l'artefact texte produit (Partie A)
-                archiveArtifacts artifacts: 'artifacts/build-info.txt', fingerprint: true
+                echo "Exécution des tâches d'infrastructure AWS sur l'agent dédié..."
+                sh '''
+                    echo "Environnement : ${ENVIRONMENT}"
+                    echo "Dry-Run       : ${DRY_RUN}"
+                '''
             }
         }
-    }
 
-    // Partie C : Section POST
-    post {
-        always {
-            echo "Nettoyage ou tâches systématiques de fin de pipeline..."
-        }
-        success {
-            echo "Le build ${currentBuild.displayName} s'est terminé avec SUCCÈS sur l'environnement ${params.ENVIRONMENT} !"
-        }
-        failure {
-            echo "ÉCHEC du build ${currentBuild.displayName}. Veuillez vérifier les logs ci-dessus."
+        stage('Déclenchement Job Aval') {
+            agent any
+            steps {
+                echo "Appel du job aval sans transmettre de secrets..."
+                // Étape 5 : Appel du job aval avec transmission des paramètres nécessaires uniquement
+                build job: 'tp4-downstream-job',
+                    parameters: [
+                        string(name: 'TARGET_ENV', value: params.ENVIRONMENT),
+                        string(name: 'TICKET_REF', value: params.CHANGE_REFERENCE)
+                    ],
+                    wait: true
+            }
         }
     }
 }
