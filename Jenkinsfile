@@ -4,73 +4,85 @@ pipeline {
     }
 
     options {
-        timeout(time: 20, unit: 'MINUTES')
-        ansiColor('xterm')
-    }
-
-    parameters {
-        choice(
-            name: 'ENVIRONMENT',
-            choices: ['dev', 'staging', 'prod'],
-            description: 'Environnement cible'
-        )
-        booleanParam(
-            name: 'SKIP_APPROVAL',
-            defaultValue: false,
-            description: 'Cocher pour ignorer la validation manuelle en dev'
-        )
+        timestamps()
+        disableConcurrentBuilds()
     }
 
     stages {
-        stage('Lintage Ansible') {
+        stage('Validation de la syntaxe') {
             steps {
-                echo '=== Validation syntaxique et bonnes pratiques (ansible-lint) ==='
-                // Utilisation de || true ou continueOnError selon si ansible-lint est strict dans le lab
-                sh 'ansible-lint playbook.yml || true'
-                sh 'ansible-playbook -i inventory.ini playbook.yml --syntax-check'
+                script {
+                    echo "=== Vérification de la syntaxe du Playbook ==="
+                    // Si ansible-lint est présent on l'utilise, sinon fallback sur la vérification standard ansible
+                    sh '''
+                        if command -v ansible-lint >/dev/null 2>&1; then
+                            ansible-lint playbook.yml > lint-report.txt || true
+                        else
+                            echo "ansible-lint non installé, fallback sur ansible-playbook --syntax-check" > lint-report.txt
+                            ansible-playbook -i inventory.ini playbook.yml --syntax-check >> lint-report.txt
+                        fi
+                        cat lint-report.txt
+                    '''
+                }
             }
         }
 
-        stage('Dry-Run & Diff (--check --diff)') {
+        stage('Simulation & Contrôle (--check --diff)') {
             steps {
-                echo '=== Simulation des modifications ==='
-                sh '''
-                    mkdir -p reports
-                    ansible-playbook -i inventory.ini playbook.yml --check --diff | tee reports/ansible-check.log
-                '''
+                withCredentials([sshUserPrivateKey(credentialsId: 'aws-ec2-ssh-key', keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_USER')]) {
+                    script {
+                        echo "=== Dry-run Ansible (--check --diff) ==="
+                        sh '''
+                            ansible-playbook -i inventory.ini playbook.yml \
+                            --check --diff \
+                            -u ${SSH_USER:-ubuntu} \
+                            --private-key "$SSH_KEY" \
+                            --ssh-common-args='-o StrictHostKeyChecking=no' > dry-run-report.txt
+                        
+                            cat dry-run-report.txt
+                        '''
+                    }
+                }
             }
         }
 
         stage('Approbation Manuelle') {
-            when {
-                expression {
-                    return (params.ENVIRONMENT == 'prod' || params.ENVIRONMENT == 'staging') || !params.SKIP_APPROVAL
-                }
-            }
             steps {
                 script {
-                    echo "Validation requise pour l'environnement : ${params.ENVIRONMENT}"
-                    input message: "Approuver le déploiement Ansible sur l'environnement ${params.ENVIRONMENT} ?",
-                          ok: "Valider et appliquer"
+                    echo "En attente de confirmation..."
+                    input message: "Validez-vous l'exécution du playbook Ansible sur l'environnement web_lab ?", 
+                          ok: "Approuver et Déployer"
                 }
             }
         }
 
-        stage('Exécution Réelle') {
+        stage('Exécution réelle') {
             steps {
-                echo '=== Application réelle du Playbook ==='
-                sh '''
-                    mkdir -p reports
-                    ansible-playbook -i inventory.ini playbook.yml | tee reports/ansible-execution.log
-                '''
+                withCredentials([sshUserPrivateKey(credentialsId: 'aws-ec2-ssh-key', keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_USER')]) {
+                    script {
+                        echo "=== Application réelle des modifications Ansible ==="
+                        sh '''
+                            ansible-playbook -i inventory.ini playbook.yml \
+                            -u ${SSH_USER:-ubuntu} \
+                            --private-key "$SSH_KEY" \
+                            --ssh-common-args='-o StrictHostKeyChecking=no' | tee execution-report.txt
+                        '''
+                    }
+                }
             }
         }
     }
 
     post {
         always {
-            echo '=== Archiving artifacts ==='
-            archiveArtifacts artifacts: 'inventory.ini, reports/*.log', allowEmptyArchive: true
+            echo "=== Archivage des rapports d'exécution ==="
+            archiveArtifacts artifacts: '*.txt', allowEmptyArchive: true
+        }
+        success {
+            echo "Pipeline TP5 exécuté avec succès !"
+        }
+        failure {
+            echo "Échec du pipeline Ansible."
         }
     }
 }
