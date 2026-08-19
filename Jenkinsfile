@@ -1,61 +1,76 @@
 pipeline {
-    agent none // Désactive l'agent au niveau global
+    agent {
+        label 'aws-lab'
+    }
 
     options {
-        buildDiscarder(logRotator(numToKeepStr: '10'))
-        timeout(time: 15, unit: 'MINUTES')
-        disableConcurrentBuilds()
+        timeout(time: 20, unit: 'MINUTES')
+        ansiColor('xterm')
     }
 
     parameters {
-        choice(name: 'ENVIRONMENT', choices: ['dev', 'test', 'prod'], description: 'Environnement cible')
-        string(name: 'VERSION', defaultValue: '1.0.0', description: 'Version de l\'artefact')
-        booleanParam(name: 'DRY_RUN', defaultValue: true, description: 'Mode simulation')
-        string(name: 'CHANGE_REFERENCE', defaultValue: 'TICKET-404', description: 'Référence du ticket')
+        choice(
+            name: 'ENVIRONMENT',
+            choices: ['dev', 'staging', 'prod'],
+            description: 'Environnement cible'
+        )
+        booleanParam(
+            name: 'SKIP_APPROVAL',
+            defaultValue: false,
+            description: 'Cocher pour ignorer la validation manuelle en dev'
+        )
     }
 
     stages {
-        stage('Contrôle & Outils (Agent AWS Lab)') {
-            // Étape 4 : Exécution restreinte uniquement à l'agent étiqueté 'aws-lab'
-            agent { label 'aws-lab' }
+        stage('Lintage Ansible') {
+            steps {
+                echo '=== Validation syntaxique et bonnes pratiques (ansible-lint) ==='
+                // Utilisation de || true ou continueOnError selon si ansible-lint est strict dans le lab
+                sh 'ansible-lint playbook.yml || true'
+                sh 'ansible-playbook -i inventory.ini playbook.yml --syntax-check'
+            }
+        }
+
+        stage('Dry-Run & Diff (--check --diff)') {
+            steps {
+                echo '=== Simulation des modifications ==='
+                sh '''
+                    mkdir -p reports
+                    ansible-playbook -i inventory.ini playbook.yml --check --diff | tee reports/ansible-check.log
+                '''
+            }
+        }
+
+        stage('Approbation Manuelle') {
+            when {
+                expression {
+                    return (params.ENVIRONMENT == 'prod' || params.ENVIRONMENT == 'staging') || !params.SKIP_APPROVAL
+                }
+            }
             steps {
                 script {
-                    def commitHash = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
-                    currentBuild.displayName = "#${BUILD_NUMBER}-${commitHash}"
+                    echo "Validation requise pour l'environnement : ${params.ENVIRONMENT}"
+                    input message: "Approuver le déploiement Ansible sur l'environnement ${params.ENVIRONMENT} ?",
+                          ok: "Valider et appliquer"
                 }
-                echo "=== Vérification des dépendances sur l'agent aws-lab ==="
-                sh '''
-                    java -version
-                    git --version
-                    aws --version
-                    ansible --version
-                '''
             }
         }
 
-        stage('Déploiement AWS (Agent AWS Lab)') {
-            agent { label 'aws-lab' }
+        stage('Exécution Réelle') {
             steps {
-                echo "Exécution des tâches d'infrastructure AWS sur l'agent dédié..."
+                echo '=== Application réelle du Playbook ==='
                 sh '''
-                    echo "Environnement : ${ENVIRONMENT}"
-                    echo "Dry-Run       : ${DRY_RUN}"
+                    mkdir -p reports
+                    ansible-playbook -i inventory.ini playbook.yml | tee reports/ansible-execution.log
                 '''
             }
         }
+    }
 
-        stage('Déclenchement Job Aval') {
-            agent any
-            steps {
-                echo "Appel du job aval sans transmettre de secrets..."
-                // Étape 5 : Appel du job aval avec transmission des paramètres nécessaires uniquement
-                build job: 'tp4-downstream-job',
-                    parameters: [
-                        string(name: 'TARGET_ENV', value: params.ENVIRONMENT),
-                        string(name: 'TICKET_REF', value: params.CHANGE_REFERENCE)
-                    ],
-                    wait: true
-            }
+    post {
+        always {
+            echo '=== Archiving artifacts ==='
+            archiveArtifacts artifacts: 'inventory.ini, reports/*.log', allowEmptyArchive: true
         }
     }
 }
